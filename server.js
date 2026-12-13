@@ -27,17 +27,26 @@ export function authorized(headers, secret) {
 }
 
 async function runCall(call) {
-  const fn = call.function ?? {};
-  const tool = tools[fn.name];
-  if (!tool) return { toolCallId: call.id, result: `Unknown tool: ${fn.name}` };
-  const args = typeof fn.arguments === "string" ? JSON.parse(fn.arguments || "{}") : fn.arguments ?? {};
+  // Accept both the flat ({ name, arguments | parameters }) and the OpenAI-style ({ function: {...} }) shapes.
+  const name = call?.name ?? call?.function?.name;
+  const id = call?.id;
+  if (typeof name !== "string" || !Object.hasOwn(tools, name)) return { toolCallId: id, result: `Unknown tool: ${name}` };
   try {
-    return { toolCallId: call.id, result: await tool(args) };
+    const raw = call.arguments ?? call.parameters ?? call.function?.arguments ?? {};
+    const args = typeof raw === "string" ? JSON.parse(raw || "{}") : raw;
+    return { toolCallId: id, result: await tools[name](args) };
   } catch (err) {
-    console.error("tool failed", fn.name, err);
-    return { toolCallId: call.id, result: "Sorry, that lookup failed. Please try again." };
+    console.error("tool failed", name, err);
+    return { toolCallId: id, result: "Sorry, that lookup failed. Please try again." };
   }
 }
+
+/** Path of a request, or null when the target cannot be parsed (e.g. "GET //"). */
+function pathOf(req) {
+  try { return new URL(req.url, "http://localhost").pathname; } catch { return null; }
+}
+
+process.on("unhandledRejection", (err) => console.error("unhandled rejection", err));
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -54,16 +63,18 @@ function json(res, status, data) {
 }
 
 export const server = http.createServer(async (req, res) => {
-  const { pathname } = new URL(req.url, "http://localhost");
+  const pathname = pathOf(req);
   if (pathname === "/health") return res.end("ok");
+  if (pathname === null) return json(res, 400, { error: "bad request" });
   if (pathname !== "/tools" || req.method !== "POST") return json(res, 404, { error: "not found" });
   if (!authorized(req.headers, SECRET)) return json(res, 401, { error: "unauthorized" });
 
   let payload;
   try { payload = JSON.parse(await readBody(req)); } catch { return json(res, 400, { error: "invalid JSON" }); }
-  const message = payload.message ?? {};
+  const message = payload?.message ?? {};
   if (message.type !== "tool-calls") return json(res, 200, {}); // other server events: acknowledge
-  const results = await Promise.all((message.toolCallList ?? []).map(runCall));
+  const calls = Array.isArray(message.toolCallList) ? message.toolCallList : [];
+  const results = await Promise.all(calls.map(runCall));
   json(res, 200, { results });
 });
 
